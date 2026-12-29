@@ -15,15 +15,17 @@ impl Rig {
     }
 
     fn down(&mut self, b: Button) -> Vec<Effect> {
-        self.engine.handle(PadEvent::Button(b, true), self.now)
+        self.engine
+            .handle_from(0, PadEvent::Button(b, true), self.now)
     }
 
     fn up(&mut self, b: Button) -> Vec<Effect> {
-        self.engine.handle(PadEvent::Button(b, false), self.now)
+        self.engine
+            .handle_from(0, PadEvent::Button(b, false), self.now)
     }
 
     fn axis(&mut self, a: Axis, v: f32) -> Vec<Effect> {
-        self.engine.handle(PadEvent::Axis(a, v), self.now)
+        self.engine.handle_from(0, PadEvent::Axis(a, v), self.now)
     }
 
     /// Runs ticks for the given time and returns everything they produced.
@@ -131,7 +133,8 @@ fn short_combo_press_taps_the_single_actions() {
 #[test]
 fn game_mode_emits_nothing_but_the_toggle() {
     let mut rig = Rig::new();
-    rig.engine.set_window("steam_app_620", true, false);
+    rig.engine
+        .set_window("steam_app_620", "steam_app_620", true, false);
     assert_eq!(rig.engine.mode(), Mode::Game);
     for b in Button::ALL {
         assert!(rig.down(b).is_empty(), "{b:?}");
@@ -150,12 +153,16 @@ fn game_mode_emits_nothing_but_the_toggle() {
 #[test]
 fn manual_toggle_lasts_until_the_window_changes() {
     let mut rig = Rig::new();
-    rig.engine.set_window("steam_app_620", true, false);
+    rig.engine
+        .set_window("steam_app_620", "steam_app_620", true, false);
     rig.engine.toggle_mode();
-    rig.engine.set_window("steam_app_620", false, false);
+    rig.engine
+        .set_window("steam_app_620", "steam_app_620", false, false);
     assert_eq!(rig.engine.mode(), Mode::Desktop);
-    rig.engine.set_window("org.kde.konsole", false, false);
-    rig.engine.set_window("steam_app_620", true, false);
+    rig.engine
+        .set_window("org.kde.konsole", "org.kde.konsole", false, false);
+    rig.engine
+        .set_window("steam_app_620", "steam_app_620", true, false);
     assert_eq!(rig.engine.mode(), Mode::Game);
 }
 
@@ -163,7 +170,8 @@ fn manual_toggle_lasts_until_the_window_changes() {
 fn fixed_mode_ignores_window_changes() {
     let mut rig = Rig::new();
     rig.engine.set_fixed_mode(Some(Mode::Desktop));
-    rig.engine.set_window("steam_app_620", true, false);
+    rig.engine
+        .set_window("steam_app_620", "steam_app_620", true, false);
     assert_eq!(rig.engine.mode(), Mode::Desktop);
     rig.engine.set_fixed_mode(None);
     assert_eq!(rig.engine.mode(), Mode::Game);
@@ -172,7 +180,7 @@ fn fixed_mode_ignores_window_changes() {
 #[test]
 fn fullscreen_video_stays_in_desktop_mode() {
     let mut rig = Rig::new();
-    rig.engine.set_window("mpv", true, false);
+    rig.engine.set_window("mpv", "mpv", true, false);
     assert_eq!(rig.engine.mode(), Mode::Desktop);
     assert_eq!(rig.engine.profile_name(), "media");
     assert_eq!(rig.down(Button::A), [key(K::KEY_SPACE, true)]);
@@ -182,7 +190,7 @@ fn fullscreen_video_stays_in_desktop_mode() {
 fn switching_to_game_releases_held_keys() {
     let mut rig = Rig::new();
     rig.down(Button::A);
-    let out = rig.engine.set_window("game.exe", true, false);
+    let out = rig.engine.set_window("game.exe", "game.exe", true, false);
     assert_eq!(out[0], key(K::BTN_LEFT, false));
     assert!(rig.up(Button::A).is_empty());
 }
@@ -192,7 +200,7 @@ fn disconnect_releases_held_keys() {
     let mut rig = Rig::new();
     rig.down(Button::A);
     rig.down(Button::Up);
-    let out = rig.engine.disconnected();
+    let out = rig.engine.disconnected(0);
     assert!(out.contains(&key(K::BTN_LEFT, false)));
     assert!(out.contains(&key(K::KEY_UP, false)));
 }
@@ -337,7 +345,8 @@ fn opening_the_keyboard_releases_stick_arrows() {
 #[test]
 fn a_launcher_game_is_detected_by_its_environment() {
     let mut rig = Rig::new();
-    rig.engine.set_window("some-native-game", false, true);
+    rig.engine
+        .set_window("some-native-game", "some-native-game", false, true);
     assert_eq!(rig.engine.mode(), Mode::Game);
 }
 
@@ -348,4 +357,101 @@ fn a_button_held_while_the_keyboard_opens_is_not_typed() {
     rig.down(Button::X);
     assert!(rig.engine.keyboard_open());
     assert!(rig.up(Button::Start).is_empty());
+}
+
+#[test]
+fn controllers_cannot_form_chords_or_toggle_together() {
+    let mut rig = Rig::new();
+    let e = &mut rig.engine;
+    let now = rig.now;
+    e.handle_from(1, PadEvent::Button(Button::Lb, true), now);
+    assert_eq!(
+        e.handle_from(2, PadEvent::Button(Button::B, true), now),
+        [key(K::BTN_RIGHT, true)]
+    );
+    e.handle_from(1, PadEvent::Button(Button::Back, true), now);
+    e.handle_from(2, PadEvent::Button(Button::Start, true), now);
+    e.tick(now + Duration::from_secs(2));
+    assert_eq!(e.mode(), Mode::Desktop);
+}
+
+#[test]
+fn disconnect_preserves_other_controller_keys_and_motion() {
+    let mut rig = Rig::new();
+    let e = &mut rig.engine;
+    let now = rig.now;
+    let click = PadEvent::Button(Button::A, true);
+    assert_eq!(e.handle_from(1, click, now), [key(K::BTN_LEFT, true)]);
+    assert!(e.handle_from(2, click, now).is_empty());
+    e.handle_from(2, PadEvent::Axis(Axis::LeftX, 1.0), now);
+    e.handle_from(1, PadEvent::Button(Button::Up, true), now);
+    e.tick(now);
+    assert_eq!(e.disconnected(1), [key(K::KEY_UP, false)]);
+    assert!(matches!(e.tick(now + Duration::from_millis(20))[..], [Effect::Move(x, 0)] if x > 0));
+    assert_eq!(e.disconnected(2), [key(K::BTN_LEFT, false)]);
+    assert_eq!(e.next_tick(), None);
+}
+
+#[test]
+fn same_class_different_window_drops_only_temporary_overrides() {
+    let mut e = Engine::new(Config::default());
+    e.set_window("first", "editor", false, false);
+    e.toggle_mode();
+    assert_eq!(e.mode_reason(), "manual until window change");
+    e.set_window("", "", false, false);
+    e.set_window("first", "editor", true, false);
+    assert_eq!(e.mode_reason(), "manual until window change");
+    e.set_window("second", "editor", false, false);
+    assert_eq!(e.mode(), Mode::Desktop);
+    assert_eq!(e.mode_reason(), "no game detected");
+    e.set_fixed_mode(Some(Mode::Game));
+    e.set_window("first", "editor", false, false);
+    assert_eq!(e.mode(), Mode::Game);
+    assert_eq!(e.mode_reason(), "fixed mode");
+}
+
+#[test]
+fn diagnostics_follow_detection_priority() {
+    let mut e = Engine::new(Config::default());
+    assert_eq!(e.mode_reason(), "no window class");
+    e.set_gamemode(true);
+    for (class, fullscreen, steam, mode, reason) in [
+        ("mpv", true, true, Mode::Desktop, "excluded window class"),
+        ("steam_app_620", true, true, Mode::Game, "SteamGameId"),
+        (
+            "steam_app_620",
+            true,
+            false,
+            Mode::Game,
+            "game window class",
+        ),
+        ("example", true, false, Mode::Game, "fullscreen"),
+        ("example", false, false, Mode::Game, "GameMode"),
+    ] {
+        e.set_window("id", class, fullscreen, steam);
+        assert_eq!((e.mode(), e.mode_reason()), (mode, reason));
+    }
+    let mut config = Config::default();
+    config.games.auto = false;
+    e.set_config(config);
+    assert_eq!(e.mode_reason(), "automatic detection disabled");
+}
+
+#[test]
+fn removing_an_inactive_pad_releases_only_its_pending_taps() {
+    let mut rig = Rig::new();
+    let now = rig.now;
+    let e = &mut rig.engine;
+    e.handle_from(3, PadEvent::Button(Button::Back, true), now);
+    assert_eq!(
+        e.handle_from(3, PadEvent::Button(Button::Back, false), now),
+        [key(K::KEY_ESC, true)]
+    );
+    e.handle_from(4, PadEvent::Button(Button::Up, true), now);
+    assert_eq!(e.disconnected(3), [key(K::KEY_ESC, false)]);
+    assert!(e.tick(now + Duration::from_secs(1)).is_empty());
+    assert_eq!(
+        e.handle_from(4, PadEvent::Button(Button::Up, false), now),
+        [key(K::KEY_UP, false)]
+    );
 }

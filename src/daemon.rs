@@ -91,6 +91,8 @@ fn worker(connection: Connection, jobs: mpsc::Receiver<Job>) {
 
 /// Watches GameMode and keeps the KWin script loaded across compositor restarts.
 fn monitor(connection: Connection, commands: Commands) {
+    // Replace a script left behind by a previous daemon with an older bus signature.
+    kde::unload_window_script(&connection);
     let mut gamemode = false;
     let mut script_failed = false;
     let mut round = 0u32;
@@ -143,6 +145,7 @@ struct Daemon {
     config_time: Option<SystemTime>,
     /// Last active window other than PadPilot's own settings.
     other_window: String,
+    other_decision: String,
 }
 
 impl Daemon {
@@ -196,20 +199,36 @@ impl Daemon {
 
     /// Updates the status text and the tray.
     fn refresh(&mut self) {
+        let class = self.engine.window_class();
+        if !class.is_empty() && class != "padpilot" {
+            self.other_window = class.to_owned();
+            self.other_decision = format!(
+                "{} ({})",
+                self.engine.mode().name(),
+                self.engine.mode_reason()
+            );
+        }
         let mut status = format!(
-            "mode: {}{}\nprofile: {}\nwindow: {}\ncontrollers: {}\n",
+            "mode: {}{}\nreason: {}\nprofile: {}\nwindow: {}\nlast other window: {}\nlast decision: {}\ncontrollers: {}\n",
             self.engine.mode().name(),
             if self.engine.fixed_mode().is_some() {
                 " (fixed)"
             } else {
                 ""
             },
+            self.engine.mode_reason(),
             self.engine.profile_name(),
+            class,
             self.other_window,
+            self.other_decision,
             self.pads.len(),
         );
         for pad in &self.pads {
-            status.push_str(&format!("  {}\n", pad.description()));
+            status.push_str(&format!(
+                "  {} [{}]\n",
+                pad.description(),
+                pad.grab_status(self.engine.wants_grab())
+            ));
         }
         if let Ok(mut shared) = self.status.lock() {
             *shared = status;
@@ -269,9 +288,11 @@ impl Daemon {
                 self.apply(effects);
                 if swap_changed {
                     // Reopened with the new mapping by the next scan.
-                    self.pads.clear();
-                    let effects = self.engine.disconnected();
-                    self.apply(effects);
+                    let pads = std::mem::take(&mut self.pads);
+                    for pad in pads {
+                        let effects = self.engine.disconnected(pad.fd());
+                        self.apply(effects);
+                    }
                 }
                 self.refresh();
                 eprintln!("padpilot: configuration loaded");
@@ -290,13 +311,10 @@ impl Daemon {
                 class,
                 fullscreen,
                 pid,
-            } => {
-                if class != "padpilot" && !class.is_empty() {
-                    self.other_window = class.clone();
-                }
-                self.engine
-                    .set_window(&class, fullscreen, launched_as_game(pid))
-            }
+                id,
+            } => self
+                .engine
+                .set_window(&id, &class, fullscreen, launched_as_game(pid)),
             Command::GameMode(active) => self.engine.set_gamemode(active),
             Command::Toggle => self.engine.toggle_mode(),
             Command::Mode(mode) => self.engine.set_fixed_mode(mode),
@@ -316,17 +334,24 @@ impl Daemon {
     /// Reads one controller; drops it if it has gone.
     fn read_pad(&mut self, index: usize) {
         let mut events: Vec<PadEvent> = Vec::new();
+        let wanted = self.engine.wants_grab();
+        let before = self.pads[index].grab_status(wanted);
         let result = self.pads[index].read(&mut events);
         for event in events {
             let now = Instant::now();
-            let effects = self.engine.handle(event, now);
+            let effects = self.engine.handle_from(self.pads[index].fd(), event, now);
             self.apply(effects);
         }
         if result.is_err() {
             let pad = self.pads.remove(index);
             eprintln!("padpilot: {} disconnected", pad.name);
-            let effects = self.engine.disconnected();
+            let mut effects = self.engine.disconnected(pad.fd());
+            if self.pads.is_empty() {
+                effects.extend(self.engine.release_all());
+            }
             self.apply(effects);
+            self.refresh();
+        } else if before != self.pads[index].grab_status(wanted) {
             self.refresh();
         }
     }
@@ -389,6 +414,7 @@ pub fn run() -> Result<()> {
         status,
         config_time: modified(&Config::path()),
         other_window: String::new(),
+        other_decision: String::new(),
     };
     daemon.refresh();
     daemon.scan();
@@ -438,8 +464,12 @@ pub fn run() -> Result<()> {
         let effects = daemon.engine.tick(Instant::now());
         daemon.apply(effects);
         let grab = daemon.engine.wants_grab();
+        let mut changed = false;
         for pad in &mut daemon.pads {
-            pad.set_grab(grab);
+            changed |= pad.set_grab(grab);
+        }
+        if changed {
+            daemon.refresh();
         }
         if housekeeping.elapsed() >= HOUSEKEEPING {
             housekeeping = Instant::now();

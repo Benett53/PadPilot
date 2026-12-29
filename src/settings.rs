@@ -97,6 +97,7 @@ struct App {
     classes: String,
     exclude: String,
     window: String,
+    status: String,
     message: String,
 }
 
@@ -112,16 +113,15 @@ fn split_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The active window last seen by the daemon, other than this one.
-fn daemon_window() -> String {
-    bus::call("Status", None)
-        .ok()
-        .flatten()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("window: ").map(str::to_string))
-        })
-        .unwrap_or_default()
+fn daemon_status() -> (String, String) {
+    let Some(status) = bus::call("Status", None).ok().flatten() else {
+        return (String::new(), "Daemon unavailable".into());
+    };
+    let field = |key| status.lines().find_map(|line| line.strip_prefix(key));
+    let window = field("last other window: ")
+        .or_else(|| field("window: "))
+        .unwrap_or_default();
+    (window.to_owned(), status)
 }
 
 fn chord_label(key: &str) -> String {
@@ -165,6 +165,7 @@ fn action_editor(ui: &mut egui::Ui, id: &str, value: &mut String, placeholder: &
 
 impl App {
     fn new(config: Config) -> App {
+        let (window, status) = daemon_status();
         App {
             classes: lines(&config.games.classes),
             exclude: lines(&config.games.exclude),
@@ -174,7 +175,8 @@ impl App {
             profile: DEFAULT_PROFILE.into(),
             new_profile: String::new(),
             chord: (Button::Lb, Button::A),
-            window: daemon_window(),
+            window,
+            status,
             message: String::new(),
         }
     }
@@ -455,16 +457,24 @@ impl App {
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label("Last active window:");
-            ui.monospace(if self.window.is_empty() {
-                "unknown"
-            } else {
-                &self.window
-            });
+            ui.strong("Daemon status");
             if ui.button("Refresh").clicked() {
-                self.window = daemon_window();
+                (self.window, self.status) = daemon_status();
             }
         });
+        egui::Grid::new("daemon_status").show(ui, |ui| {
+            for line in self.status.lines() {
+                let (label, value) = if line.starts_with("  ") {
+                    ("", line.trim())
+                } else {
+                    line.split_once(": ").unwrap_or(("", line))
+                };
+                ui.weak(label);
+                ui.label(if value.is_empty() { "—" } else { value });
+                ui.end_row();
+            }
+        });
+        ui.add_space(8.0);
         ui.columns(2, |columns| {
             columns[0].label("Games (window class, one per line)");
             columns[0].add(egui::TextEdit::multiline(&mut self.classes).desired_rows(10));

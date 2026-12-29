@@ -49,7 +49,9 @@ On-screen keyboard: left stick or D-pad selects, A types, B closes, X backspace,
 
 In game mode PadPilot sends nothing and releases the controller. It switches automatically when the active window is fullscreen, belongs to a Steam game, matches a known game or emulator, or while a program is registered with GameMode. Browsers and video players are excluded. Holding Back + Start overrides this until another window becomes active; the tray icon offers a fixed mode.
 
-In desktop mode the controller is grabbed, so other programs do not react to it at the same time.
+In desktop mode PadPilot waits for each controller to return to neutral before grabbing it. Buttons held when a controller connects do not trigger actions. Combinations must be pressed on the same controller. All controllers share the active mode, profile and on-screen keyboard.
+
+Run `padpilot status` or select **Refresh** under **Games and profiles** to see the mode, detection reason, profile and grab state of each controller. The last window outside the settings and its mode decision remain visible when the settings have focus.
 
 ## Configuration
 

@@ -24,7 +24,7 @@ Usage: padpilot [command]
 
   run                        start the controller service (default)
   settings                   open the settings window
-  status                     show mode, profile and controllers
+  status                     show mode, detection reason, profile and controller states
   toggle                     switch between desktop and game mode
   mode auto|desktop|game     choose the mode or detect it automatically
   keyboard                   show or hide the on-screen keyboard

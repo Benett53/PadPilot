@@ -61,12 +61,42 @@ impl Mapping {
 pub struct State {
     buttons: BTreeSet<Button>,
     axes: [f32; 4],
+    unmapped: BTreeSet<u16>,
 }
 
 impl State {
+    /// Seed the grab guard without replaying held controls as new actions.
+    fn snapshot(
+        mapping: &Mapping,
+        keys: impl Iterator<Item = K>,
+        axes: impl Iterator<Item = (Abs, i32)>,
+    ) -> Self {
+        let mut state = Self::default();
+        let mut ignored = Vec::new();
+        for key in keys {
+            translate(
+                mapping,
+                &mut state,
+                (*evdev::KeyEvent::new(key, 1)).destructure(),
+                &mut ignored,
+            );
+        }
+        for (axis, value) in axes {
+            translate(
+                mapping,
+                &mut state,
+                (*evdev::AbsoluteAxisEvent::new(axis, value)).destructure(),
+                &mut ignored,
+            );
+        }
+        state
+    }
+
     /// True when nothing is pressed or deflected.
     pub fn neutral(&self) -> bool {
-        self.buttons.is_empty() && self.axes.iter().all(|a| a.abs() < 0.3)
+        self.unmapped.is_empty()
+            && self.buttons.is_empty()
+            && self.axes.iter().all(|a| a.abs() < 0.3)
     }
 
     fn set(&mut self, button: Button, down: bool, out: &mut Vec<PadEvent>) {
@@ -115,7 +145,14 @@ pub fn translate(
                 K::BTN_DPAD_DOWN => Button::Down,
                 K::BTN_DPAD_LEFT => Button::Left,
                 K::BTN_DPAD_RIGHT => Button::Right,
-                _ => return,
+                _ => {
+                    if value == 1 {
+                        state.unmapped.insert(code.0);
+                    } else {
+                        state.unmapped.remove(&code.0);
+                    }
+                    return;
+                }
             };
             state.set(button, value == 1, out);
         }
@@ -243,16 +280,23 @@ impl Pad {
             || device.input_id().vendor() == 0x045e
             || lower.contains("x-box")
             || lower.contains("xbox");
-        let ranges = device
-            .get_absinfo()?
+        let axes: Vec<_> = device.get_absinfo()?.collect();
+        let ranges = axes
+            .iter()
             .map(|(code, info)| (code.0, (info.minimum(), info.maximum())))
             .collect();
+        let mapping = Mapping::new(xbox != swap_xy, ranges);
+        let state = State::snapshot(
+            &mapping,
+            device.get_key_state()?.iter(),
+            axes.iter().map(|(code, info)| (*code, info.value())),
+        );
         Ok(Pad {
             device,
             path: path.to_path_buf(),
             name,
-            mapping: Mapping::new(xbox != swap_xy, ranges),
-            state: State::default(),
+            mapping,
+            state,
             grabbed: false,
         })
     }
@@ -286,9 +330,9 @@ impl Pad {
 
     /// Grabbing waits until the controller is idle so that no other program is
     /// left with a button that never gets released.
-    pub fn set_grab(&mut self, grab: bool) {
+    pub fn set_grab(&mut self, grab: bool) -> bool {
         if grab == self.grabbed || (grab && !self.state.neutral()) {
-            return;
+            return false;
         }
         let result = if grab {
             self.device.grab()
@@ -296,8 +340,24 @@ impl Pad {
             self.device.ungrab()
         };
         match result {
-            Ok(()) => self.grabbed = grab,
-            Err(e) => eprintln!("padpilot: grab on {}: {e}", self.name),
+            Ok(()) => {
+                self.grabbed = grab;
+                true
+            }
+            Err(e) => {
+                eprintln!("padpilot: grab on {}: {e}", self.name);
+                false
+            }
+        }
+    }
+
+    pub fn grab_status(&self, wanted: bool) -> &'static str {
+        match (self.grabbed, wanted) {
+            (true, true) => "grabbed",
+            (true, false) => "release pending",
+            (false, true) if !self.state.neutral() => "waiting for neutral",
+            (false, true) => "grab pending",
+            (false, false) => "released",
         }
     }
 }
@@ -328,6 +388,27 @@ mod tests {
 
     fn abs(axis: Abs, value: i32) -> InputEvent {
         *AbsoluteAxisEvent::new(axis, value)
+    }
+
+    #[test]
+    fn held_controls_block_grab_until_released() {
+        let m = xpad();
+        let mut s = State::snapshot(
+            &m,
+            [K::BTN_SOUTH].into_iter(),
+            [(Abs::ABS_X, 32767), (Abs::ABS_Z, 900), (Abs::ABS_HAT0Y, -1)].into_iter(),
+        );
+        assert!(run(&m, &mut s, &[*KeyEvent::new(K::BTN_SOUTH, 1)]).is_empty());
+        for event in [
+            abs(Abs::ABS_X, 0),
+            abs(Abs::ABS_Z, 0),
+            abs(Abs::ABS_HAT0Y, 0),
+            *KeyEvent::new(K::BTN_SOUTH, 0),
+        ] {
+            assert!(!s.neutral());
+            run(&m, &mut s, &[event]);
+        }
+        assert!(s.neutral());
     }
 
     #[test]

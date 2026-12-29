@@ -88,8 +88,6 @@ enum Held {
 
 struct OpenKeyboard {
     osk: Osk,
-    /// Key held by the controller button that typed it.
-    typing: Option<(Button, Vec<u16>)>,
 }
 
 pub struct Engine {
@@ -101,12 +99,24 @@ pub struct Engine {
 
     mode: Mode,
     mode_override: Override,
+    window_id: String,
     window_class: String,
     window_fullscreen: bool,
     /// The active window belongs to a process a game launcher started.
     window_launched_game: bool,
     gamemode_active: bool,
 
+    key_count: BTreeMap<u16, u32>,
+    keyboard: Option<OpenKeyboard>,
+    // The device being processed and all other connected devices.
+    input: Controller,
+    others: Vec<Controller>,
+}
+
+#[derive(Default)]
+struct Controller {
+    id: Option<i32>,
+    typing: Option<(Button, Vec<u16>)>,
     held: BTreeSet<Button>,
     active: BTreeMap<Button, Held>,
     /// Buttons that act on release unless used in a chord or combo first.
@@ -115,10 +125,9 @@ pub struct Engine {
 
     axes: [f32; 4],
     stick_keys: [Option<u16>; 4],
-    key_count: BTreeMap<u16, u32>,
+
     releases: Vec<(Instant, Vec<u16>)>,
 
-    keyboard: Option<OpenKeyboard>,
     repeat: Option<(Direction, Instant)>,
 
     last_tick: Option<Instant>,
@@ -162,24 +171,38 @@ impl Engine {
             manual_profile: None,
             mode: Mode::Desktop,
             mode_override: Override::None,
+            window_id: String::new(),
             window_class: String::new(),
             window_fullscreen: false,
             window_launched_game: false,
             gamemode_active: false,
-            held: BTreeSet::new(),
-            active: BTreeMap::new(),
-            pending: BTreeSet::new(),
-            combo_since: None,
-            axes: [0.0; 4],
-            stick_keys: [None; 4],
             key_count: BTreeMap::new(),
-            releases: Vec::new(),
             keyboard: None,
-            repeat: None,
-            last_tick: None,
-            move_rest: (0.0, 0.0),
-            scroll_rest: (0.0, 0.0),
+            input: Controller::default(),
+            others: Vec::new(),
         }
+    }
+
+    fn controllers(&mut self) -> impl Iterator<Item = &mut Controller> {
+        std::iter::once(&mut self.input).chain(self.others.iter_mut())
+    }
+
+    pub fn handle_from(&mut self, id: i32, event: PadEvent, now: Instant) -> Vec<Effect> {
+        let id = Some(id);
+        if self.input.id.is_none() {
+            self.input.id = id;
+        } else if self.input.id != id {
+            if let Some(other) = self.others.iter_mut().find(|c| c.id == id) {
+                std::mem::swap(&mut self.input, other);
+            } else {
+                let next = Controller {
+                    id,
+                    ..Default::default()
+                };
+                self.others.push(std::mem::replace(&mut self.input, next));
+            }
+        }
+        self.handle(event, now)
     }
 
     pub fn config(&self) -> &Config {
@@ -223,13 +246,22 @@ impl Engine {
         out
     }
 
-    pub fn set_window(&mut self, class: &str, fullscreen: bool, game: bool) -> Vec<Effect> {
+    pub fn set_window(
+        &mut self,
+        id: &str,
+        class: &str,
+        fullscreen: bool,
+        game: bool,
+    ) -> Vec<Effect> {
         let mut out = Vec::new();
-        if !class.is_empty()
-            && class != self.window_class
+        if !id.is_empty()
+            && id != self.window_id
             && matches!(self.mode_override, Override::UntilWindowChange(_))
         {
             self.mode_override = Override::None;
+        }
+        if !id.is_empty() {
+            self.window_id = id.to_string();
         }
         self.window_class = class.to_string();
         self.window_fullscreen = fullscreen;
@@ -259,7 +291,7 @@ impl Engine {
             Mode::Desktop => Mode::Game,
             Mode::Game => Mode::Desktop,
         };
-        self.mode_override = if target == self.detected_mode() {
+        self.mode_override = if target == self.detection().0 {
             Override::None
         } else {
             Override::UntilWindowChange(target)
@@ -284,43 +316,56 @@ impl Engine {
             self.close_keyboard(&mut out);
         } else if self.mode == Mode::Desktop {
             // The sticks move the highlight now and must not keep keys down.
-            for slot in 0..self.stick_keys.len() {
-                if let Some(code) = self.stick_keys[slot].take() {
-                    self.release(&[code], &mut out);
-                }
+            let mut keys = Vec::new();
+            for c in self.controllers() {
+                keys.extend(std::mem::take(&mut c.stick_keys).into_iter().flatten());
+                c.pending.clear();
             }
-            // Buttons pressed before the keyboard opened are not typed.
-            self.pending.clear();
+            self.release(&keys, &mut out);
             let osk = Osk::default();
             out.push(Effect::Keyboard(Some(osk.clone())));
-            self.keyboard = Some(OpenKeyboard { osk, typing: None });
+            self.keyboard = Some(OpenKeyboard { osk });
         }
         out
     }
 
-    fn detected_mode(&self) -> Mode {
+    pub fn window_class(&self) -> &str {
+        &self.window_class
+    }
+
+    pub fn mode_reason(&self) -> &'static str {
+        match self.mode_override {
+            Override::None => self.detection().1,
+            Override::Fixed(_) => "fixed mode",
+            Override::UntilWindowChange(_) => "manual until window change",
+        }
+    }
+
+    fn detection(&self) -> (Mode, &'static str) {
         let games = &self.config.games;
         let class = &self.window_class;
-        if !games.auto || class.is_empty() {
-            return Mode::Desktop;
-        }
-        if games.exclude.iter().any(|p| class_matches(p, class)) {
-            return Mode::Desktop;
-        }
-        let game = games.classes.iter().any(|p| class_matches(p, class))
-            || self.window_launched_game
-            || (games.fullscreen && self.window_fullscreen)
-            || (games.gamemode && self.gamemode_active);
-        if game {
-            Mode::Game
+        if !games.auto {
+            (Mode::Desktop, "automatic detection disabled")
+        } else if class.is_empty() {
+            (Mode::Desktop, "no window class")
+        } else if games.exclude.iter().any(|p| class_matches(p, class)) {
+            (Mode::Desktop, "excluded window class")
+        } else if self.window_launched_game {
+            (Mode::Game, "SteamGameId")
+        } else if games.classes.iter().any(|p| class_matches(p, class)) {
+            (Mode::Game, "game window class")
+        } else if games.fullscreen && self.window_fullscreen {
+            (Mode::Game, "fullscreen")
+        } else if games.gamemode && self.gamemode_active {
+            (Mode::Game, "GameMode")
         } else {
-            Mode::Desktop
+            (Mode::Desktop, "no game detected")
         }
     }
 
     fn apply_mode(&mut self, out: &mut Vec<Effect>) {
         let mode = match self.mode_override {
-            Override::None => self.detected_mode(),
+            Override::None => self.detection().0,
             Override::UntilWindowChange(m) | Override::Fixed(m) => m,
         };
         if mode == self.mode {
@@ -384,11 +429,12 @@ impl Engine {
         for code in std::mem::take(&mut self.key_count).into_keys() {
             out.push(Effect::Key(code, false));
         }
-        self.active.clear();
-        self.releases.clear();
-        self.stick_keys = [None; 4];
-        if let Some(kb) = &mut self.keyboard {
-            kb.typing = None;
+        for c in self.controllers() {
+            c.active.clear();
+            c.releases.clear();
+            c.stick_keys = [None; 4];
+            c.typing = None;
+            c.pending.clear();
         }
     }
 
@@ -398,48 +444,74 @@ impl Engine {
         let mut out = Vec::new();
         self.close_keyboard(&mut out);
         self.release_keys(&mut out);
-        self.pending.clear();
-        self.repeat = None;
+        for c in self.controllers() {
+            c.repeat = None;
+            c.combo_since = None;
+        }
         out
     }
 
     /// Forgets the controller state after a device disappeared.
-    pub fn disconnected(&mut self) -> Vec<Effect> {
-        let out = self.release_all();
-        self.held.clear();
-        self.axes = [0.0; 4];
-        self.combo_since = None;
+    pub fn disconnected(&mut self, id: i32) -> Vec<Effect> {
+        let id = Some(id);
+        let c = if self.input.id == id {
+            std::mem::replace(&mut self.input, self.others.pop().unwrap_or_default())
+        } else if let Some(i) = self.others.iter().position(|c| c.id == id) {
+            self.others.swap_remove(i)
+        } else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for action in c.active.into_values() {
+            if let Held::Keys(keys) = action {
+                self.release(&keys, &mut out);
+            }
+        }
+        for (_, keys) in c.releases {
+            self.release(&keys, &mut out);
+        }
+        for code in c.stick_keys.into_iter().flatten() {
+            if self.keyboard.is_none() {
+                self.release(&[code], &mut out);
+            }
+        }
+        if let Some((_, keys)) = c.typing {
+            self.release(&keys, &mut out);
+        }
         out
     }
 
     fn close_keyboard(&mut self, out: &mut Vec<Effect>) {
-        if let Some(kb) = self.keyboard.take() {
-            if let Some((_, codes)) = kb.typing {
-                self.release(&codes, out);
+        if self.keyboard.take().is_some() {
+            let mut keys = Vec::new();
+            for c in self.controllers() {
+                if let Some((_, codes)) = c.typing.take() {
+                    keys.extend(codes);
+                }
+                c.repeat = None;
+                c.stick_keys = [None; 4];
+                c.pending.clear();
             }
-            self.repeat = None;
-            // While open, these only tracked the highlight movement.
-            self.stick_keys = [None; 4];
-            self.pending.clear();
+            self.release(&keys, out);
             out.push(Effect::Keyboard(None));
         }
     }
 
-    pub fn handle(&mut self, event: PadEvent, now: Instant) -> Vec<Effect> {
+    fn handle(&mut self, event: PadEvent, now: Instant) -> Vec<Effect> {
         let mut out = Vec::new();
         match event {
             PadEvent::Button(button, true) => {
-                if self.held.insert(button) {
+                if self.input.held.insert(button) {
                     self.button_down(button, now, &mut out);
                 }
             }
             PadEvent::Button(button, false) => {
-                if self.held.remove(&button) {
+                if self.input.held.remove(&button) {
                     self.button_up(button, now, &mut out);
                 }
             }
             PadEvent::Axis(axis, value) => {
-                self.axes[axis_index(axis)] = value.clamp(-1.0, 1.0);
+                self.input.axes[axis_index(axis)] = value.clamp(-1.0, 1.0);
                 if self.mode == Mode::Desktop {
                     self.stick_events(now, &mut out);
                 }
@@ -450,8 +522,8 @@ impl Engine {
 
     fn button_down(&mut self, button: Button, now: Instant, out: &mut Vec<Effect>) {
         let combo = self.config.toggle_combo();
-        if combo.contains(&button) && combo.iter().all(|b| self.held.contains(b)) {
-            self.combo_since = Some(now);
+        if combo.contains(&button) && combo.iter().all(|b| self.input.held.contains(b)) {
+            self.input.combo_since = Some(now);
         }
         if self.mode == Mode::Game {
             return;
@@ -459,7 +531,7 @@ impl Engine {
         let in_combo = combo.len() > 1 && combo.contains(&button);
         if self.keyboard.is_some() {
             if in_combo {
-                self.pending.insert(button);
+                self.input.pending.insert(button);
             } else {
                 self.keyboard_down(button, now, out);
             }
@@ -467,12 +539,13 @@ impl Engine {
         }
 
         let chord = self
+            .input
             .held
             .iter()
             .filter(|m| **m != button)
             .find_map(|m| Some((*m, self.profile.chords.get(&(*m, button))?.clone())));
         if let Some((modifier, action)) = chord {
-            self.pending.remove(&modifier);
+            self.input.pending.remove(&modifier);
             self.run(button, action, now, out);
             return;
         }
@@ -484,7 +557,7 @@ impl Engine {
             Some(Action::Precision | Action::Fast)
         );
         if (self.profile.is_modifier(button) || in_combo) && !held_action {
-            self.pending.insert(button);
+            self.input.pending.insert(button);
             return;
         }
         if let Some(action) = self.profile.single.get(&button).cloned() {
@@ -494,44 +567,39 @@ impl Engine {
 
     fn button_up(&mut self, button: Button, now: Instant, out: &mut Vec<Effect>) {
         if self.config.toggle_combo().contains(&button) {
-            self.combo_since = None;
+            self.input.combo_since = None;
         }
         if let Some((_, direction_button)) = self.repeat_button() {
             if direction_button == button {
-                self.repeat = None;
+                self.input.repeat = None;
             }
         }
-        if let Some(kb) = &mut self.keyboard {
-            if kb.typing.as_ref().is_some_and(|(b, _)| *b == button) {
-                let (_, codes) = kb.typing.take().expect("checked above");
-                self.release(&codes, out);
-                if let Some(kb) = &mut self.keyboard {
-                    kb.osk.consume();
-                    out.push(Effect::Keyboard(Some(kb.osk.clone())));
-                }
-                return;
+        if let Some((_, codes)) = self.input.typing.take_if(|(b, _)| *b == button) {
+            self.release(&codes, out);
+            if let Some(kb) = &mut self.keyboard {
+                kb.osk.consume();
+                out.push(Effect::Keyboard(Some(kb.osk.clone())));
             }
+            return;
         }
-        if self.pending.remove(&button) {
+        if self.input.pending.remove(&button) {
             if self.keyboard.is_some() {
                 self.keyboard_down(button, now, out);
-                if let Some(kb) = &mut self.keyboard {
-                    if let Some((_, codes)) = kb.typing.take() {
-                        self.releases.push((now + TAP, codes));
-                    }
+                if let Some((_, codes)) = self.input.typing.take_if(|(b, _)| *b == button) {
+                    self.input.releases.push((now + TAP, codes));
                 }
                 return;
             }
             if let Some(action) = self.profile.single.get(&button).cloned() {
                 self.run(button, action, now, out);
                 // A tap: schedule the release instead of waiting for one.
-                if let Some(Held::Keys(codes)) = self.active.remove(&button) {
-                    self.releases.push((now + TAP, codes));
+                if let Some(Held::Keys(codes)) = self.input.active.remove(&button) {
+                    self.input.releases.push((now + TAP, codes));
                 }
             }
             return;
         }
-        if let Some(Held::Keys(codes)) = self.active.remove(&button) {
+        if let Some(Held::Keys(codes)) = self.input.active.remove(&button) {
             self.release(&codes, out);
         }
     }
@@ -541,13 +609,13 @@ impl Engine {
             Action::None => {}
             Action::Keys(codes) => {
                 self.press(&codes, out);
-                self.active.insert(button, Held::Keys(codes));
+                self.input.active.insert(button, Held::Keys(codes));
             }
             Action::Precision => {
-                self.active.insert(button, Held::Precision);
+                self.input.active.insert(button, Held::Precision);
             }
             Action::Fast => {
-                self.active.insert(button, Held::Fast);
+                self.input.active.insert(button, Held::Fast);
             }
             Action::Shortcut { component, name } => out.push(Effect::Shortcut { component, name }),
             Action::Run(command) => out.push(Effect::Run(command)),
@@ -586,7 +654,7 @@ impl Engine {
                     _ => Direction::Right,
                 };
                 self.navigate(direction, out);
-                self.repeat = Some((direction, now + REPEAT_DELAY));
+                self.input.repeat = Some((direction, now + REPEAT_DELAY));
                 return;
             }
             Button::A => {
@@ -634,12 +702,12 @@ impl Engine {
         };
         let Some(code) = code else { return };
         let Some(kb) = &mut self.keyboard else { return };
-        if kb.typing.is_some() {
+        if self.input.typing.is_some() {
             return;
         }
         let mut codes = kb.osk.active_modifiers();
         codes.push(code);
-        kb.typing = Some((button, codes.clone()));
+        self.input.typing = Some((button, codes.clone()));
         self.press(&codes, out);
     }
 
@@ -659,7 +727,7 @@ impl Engine {
 
     /// The button whose release stops the current key repeat.
     fn repeat_button(&self) -> Option<(Direction, Button)> {
-        let (direction, _) = self.repeat?;
+        let (direction, _) = self.input.repeat?;
         let button = match direction {
             Direction::Up => Button::Up,
             Direction::Down => Button::Down,
@@ -690,11 +758,11 @@ impl Engine {
         use evdev::KeyCode as K;
         for stick in 0..2 {
             let role = self.stick_role(stick);
-            let (x, y) = (self.axes[stick * 2], self.axes[stick * 2 + 1]);
+            let (x, y) = (self.input.axes[stick * 2], self.input.axes[stick * 2 + 1]);
             for (slot, value) in [(stick * 2, x), (stick * 2 + 1, y)] {
                 let horizontal = slot % 2 == 0;
                 // Hysteresis: engage at 0.6, let go below 0.4.
-                let threshold = if self.stick_keys[slot].is_some() {
+                let threshold = if self.input.stick_keys[slot].is_some() {
                     0.4
                 } else {
                     0.6
@@ -709,10 +777,10 @@ impl Engine {
                     (false, false) => K::KEY_UP.0,
                     (false, true) => K::KEY_DOWN.0,
                 });
-                if code == self.stick_keys[slot] {
+                if code == self.input.stick_keys[slot] {
                     continue;
                 }
-                let previous = std::mem::replace(&mut self.stick_keys[slot], code);
+                let previous = std::mem::replace(&mut self.input.stick_keys[slot], code);
                 if self.keyboard.is_some() {
                     match code {
                         Some(c) => {
@@ -723,11 +791,13 @@ impl Engine {
                                 _ => Direction::Down,
                             };
                             self.navigate(direction, out);
-                            self.repeat = Some((direction, now + REPEAT_DELAY));
+                            self.input.repeat = Some((direction, now + REPEAT_DELAY));
                         }
                         None => {
-                            if self.stick_keys[0].is_none() && self.stick_keys[1].is_none() {
-                                self.repeat = None;
+                            if self.input.stick_keys[0].is_none()
+                                && self.input.stick_keys[1].is_none()
+                            {
+                                self.input.repeat = None;
                             }
                         }
                     }
@@ -745,40 +815,51 @@ impl Engine {
 
     /// Advances everything that depends on time.
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        let mut out = self.tick_controller(now);
+        for i in 0..self.others.len() {
+            std::mem::swap(&mut self.input, &mut self.others[i]);
+            out.extend(self.tick_controller(now));
+            std::mem::swap(&mut self.input, &mut self.others[i]);
+        }
+        out
+    }
+
+    fn tick_controller(&mut self, now: Instant) -> Vec<Effect> {
         let mut out = Vec::new();
         let dt = self
+            .input
             .last_tick
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32())
             .min(MAX_STEP);
-        self.last_tick = Some(now);
+        self.input.last_tick = Some(now);
 
         let due: Vec<Vec<u16>> = {
-            let (due, later) = std::mem::take(&mut self.releases)
+            let (due, later) = std::mem::take(&mut self.input.releases)
                 .into_iter()
                 .partition::<Vec<_>, _>(|(at, _)| *at <= now);
-            self.releases = later;
+            self.input.releases = later;
             due.into_iter().map(|(_, codes)| codes).collect()
         };
         for codes in due {
             self.release(&codes, &mut out);
         }
 
-        if let Some(since) = self.combo_since {
+        if let Some(since) = self.input.combo_since {
             if now.duration_since(since)
                 >= Duration::from_millis(self.config.general.toggle_hold_ms)
             {
-                self.combo_since = None;
+                self.input.combo_since = None;
                 for button in self.config.toggle_combo() {
-                    self.pending.remove(&button);
+                    self.input.pending.remove(&button);
                 }
                 out.extend(self.toggle_mode());
             }
         }
 
-        if let Some((direction, at)) = self.repeat {
+        if let Some((direction, at)) = self.input.repeat {
             if now >= at {
                 self.navigate(direction, &mut out);
-                self.repeat = Some((direction, now + REPEAT_EVERY));
+                self.input.repeat = Some((direction, now + REPEAT_EVERY));
             }
         }
 
@@ -786,8 +867,8 @@ impl Engine {
             self.pointer(dt, &mut out);
         }
         // Do not count the time spent idle towards the next movement.
-        if self.next_tick().is_none() {
-            self.last_tick = None;
+        if !self.needs_tick(&self.input) {
+            self.input.last_tick = None;
         }
         out
     }
@@ -795,18 +876,23 @@ impl Engine {
     fn pointer(&mut self, dt: f32, out: &mut Vec<Effect>) {
         let p = &self.config.pointer;
         let mut factor = 1.0;
-        if self.active.values().any(|h| matches!(h, Held::Precision)) {
+        if self
+            .input
+            .active
+            .values()
+            .any(|h| matches!(h, Held::Precision))
+        {
             factor *= p.precision_factor;
         }
-        if self.active.values().any(|h| matches!(h, Held::Fast)) {
+        if self.input.active.values().any(|h| matches!(h, Held::Fast)) {
             factor *= p.fast_factor;
         }
         let (mut moving, mut scrolling) = (false, false);
         for stick in 0..2 {
             let role = self.stick_role(stick);
             let (x, y) = shape(
-                self.axes[stick * 2],
-                self.axes[stick * 2 + 1],
+                self.input.axes[stick * 2],
+                self.input.axes[stick * 2 + 1],
                 p.deadzone,
                 p.curve,
             );
@@ -816,8 +902,8 @@ impl Engine {
             match role {
                 StickRole::Mouse => {
                     moving = true;
-                    self.move_rest.0 += x * p.speed * factor * dt;
-                    self.move_rest.1 += y * p.speed * factor * dt;
+                    self.input.move_rest.0 += x * p.speed * factor * dt;
+                    self.input.move_rest.1 += y * p.speed * factor * dt;
                 }
                 StickRole::Scroll => {
                     scrolling = true;
@@ -826,28 +912,28 @@ impl Engine {
                     let y = if y.abs() * 2.0 < x.abs() { 0.0 } else { y };
                     let direction = if p.natural_scroll { -1.0 } else { 1.0 };
                     let units = p.scroll_speed * 120.0 * factor * dt * direction;
-                    self.scroll_rest.0 += x * units;
-                    self.scroll_rest.1 -= y * units;
+                    self.input.scroll_rest.0 += x * units;
+                    self.input.scroll_rest.1 -= y * units;
                 }
                 StickRole::Arrows | StickRole::None => {}
             }
         }
         if !moving {
-            self.move_rest = (0.0, 0.0);
+            self.input.move_rest = (0.0, 0.0);
         }
         if !scrolling {
-            self.scroll_rest = (0.0, 0.0);
+            self.input.scroll_rest = (0.0, 0.0);
         }
         let (dx, dy) = (
-            take_whole(&mut self.move_rest.0),
-            take_whole(&mut self.move_rest.1),
+            take_whole(&mut self.input.move_rest.0),
+            take_whole(&mut self.input.move_rest.1),
         );
         if dx != 0 || dy != 0 {
             out.push(Effect::Move(dx, dy));
         }
         let (sx, sy) = (
-            take_whole(&mut self.scroll_rest.0),
-            take_whole(&mut self.scroll_rest.1),
+            take_whole(&mut self.input.scroll_rest.0),
+            take_whole(&mut self.input.scroll_rest.1),
         );
         if sx != 0 || sy != 0 {
             out.push(Effect::Scroll(sx, sy));
@@ -856,14 +942,20 @@ impl Engine {
 
     /// How long the caller may sleep before the next `tick`.
     pub fn next_tick(&self) -> Option<Duration> {
+        std::iter::once(&self.input)
+            .chain(&self.others)
+            .any(|c| self.needs_tick(c))
+            .then_some(Duration::from_millis(8))
+    }
+
+    fn needs_tick(&self, c: &Controller) -> bool {
         let analog = self.mode == Mode::Desktop
             && (0..2).any(|s| {
-                self.axes[s * 2].hypot(self.axes[s * 2 + 1]) > self.config.pointer.deadzone
+                c.axes[s * 2].hypot(c.axes[s * 2 + 1]) > self.config.pointer.deadzone
                     && matches!(self.stick_role(s), StickRole::Mouse | StickRole::Scroll)
             });
-        let timed =
-            self.combo_since.is_some() || self.repeat.is_some() || !self.releases.is_empty();
-        (analog || timed).then_some(Duration::from_millis(8))
+        let timed = c.combo_since.is_some() || c.repeat.is_some() || !c.releases.is_empty();
+        analog || timed
     }
 }
 

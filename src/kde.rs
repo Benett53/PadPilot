@@ -19,7 +19,8 @@ function report() {
              "ActiveWindow",
              current ? String(current.resourceClass) : "",
              current ? Boolean(current.fullScreen) : false,
-             current ? current.pid : 0);
+             current ? current.pid : 0,
+             current ? String(current.internalId) : "");
 }
 
 function activated(window) {

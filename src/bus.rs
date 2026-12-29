@@ -18,6 +18,7 @@ pub enum Command {
         class: String,
         fullscreen: bool,
         pid: i32,
+        id: String,
     },
     GameMode(bool),
     Toggle,
@@ -75,11 +76,12 @@ fn parse_mode(text: &str) -> zbus::fdo::Result<Option<Mode>> {
 
 #[zbus::interface(name = "org.padpilot.PadPilot")]
 impl Service {
-    fn active_window(&self, class: String, fullscreen: bool, pid: i32) {
+    fn active_window(&self, class: String, fullscreen: bool, pid: i32, id: String) {
         self.commands.send(Command::ActiveWindow {
             class,
             fullscreen,
             pid,
+            id,
         });
     }
 
